@@ -19,14 +19,14 @@ use phpev_core::config::Config;
 use phpev_core::layout::Layout;
 use phpev_core::shim;
 use phpev_core::sites::{self, Site};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::fastcgi::{self, Event, Params};
 use crate::htaccess::{self, Outcome};
 use crate::http_util::{empty, escape, full, internal, text, Body, ChannelBody};
-use crate::log::log_warn;
+use crate::log::{log_info, log_warn};
 use crate::metrics::{self, Metrics, Record};
 use crate::pool::{Lease, Pools};
 
@@ -42,6 +42,10 @@ const INLINE_RESPONSE_MAX: usize = 1 << 20;
 /// …unless PHP pauses longer than this between records (SSE, StreamedResponse,
 /// flush() loops): then the rest is streamed as it arrives.
 const STREAM_AFTER_PAUSE: Duration = Duration::from_millis(20);
+/// A cancelled request whose PHP sends output without ending within this time
+/// streams to nobody (SSE, flush() loops): its connection is dropped and PHP
+/// stops at its next write, as under Apache.
+const DRAIN_OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
 pub struct Router {
     layout: Layout,
@@ -635,19 +639,24 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
     // A kept-alive connection can be stale (worker restarted). Requests without a
     // body can simply be replayed on a fresh connection.
     let mut sent = send_request(&mut conn, &params, buffered.as_ref(), streamed).await;
-    let mut reader = BufReader::new(conn);
+    let port = lease.port;
+    let mut php = Running {
+        pools: pools.clone(),
+        io: Some((lease, BufReader::new(conn))),
+        drainable: false,
+    };
     let mut first = match &sent {
-        Ok(()) => fastcgi::read_event(&mut reader).await,
+        Ok(()) => php.next_event().await,
         Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
     };
     if first.is_err() && reused && content_length == 0 {
-        match TcpStream::connect((Ipv4Addr::LOCALHOST, lease.port)).await {
+        match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
             Ok(mut fresh) => {
                 let _ = fresh.set_nodelay(true);
                 sent = send_request(&mut fresh, &params, None, None).await;
-                reader = BufReader::new(fresh);
+                *php.reader() = BufReader::new(fresh);
                 first = match sent {
-                    Ok(()) => fastcgi::read_event(&mut reader).await,
+                    Ok(()) => php.next_event().await,
                     Err(e) => Err(e),
                 };
             }
@@ -669,7 +678,7 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
             Ok(Event::Stderr(data)) => log_warn!("php stderr: {}", String::from_utf8_lossy(&data).trim()),
             Ok(Event::End { .. }) => {
                 if head_buf.is_empty() {
-                    pools.release(lease, Some(reader.into_inner())).await;
+                    php.release(true).await;
                     return text(StatusCode::BAD_GATEWAY, "PHPev: php-cgi returned no response");
                 }
                 // Output without a header terminator: treat it all as body.
@@ -683,14 +692,14 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
                 );
             }
             Err(e) => {
-                pools.release(lease, None).await;
+                php.release(false).await;
                 return text(
                     StatusCode::BAD_GATEWAY,
                     &format!("PHPev: php-cgi connection failed: {e}"),
                 );
             }
         }
-        event = fastcgi::read_event(&mut reader).await;
+        event = php.next_event().await;
     };
 
     // Keep reading while PHP keeps producing without pausing: most responses
@@ -700,10 +709,10 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
     while !ended && body_buf.len() <= INLINE_RESPONSE_MAX {
         // fill_buf is cancel-safe (consumes nothing); read_event is not, so
         // only the wait for the *next* record is bounded by the timeout.
-        match tokio::time::timeout(STREAM_AFTER_PAUSE, reader.fill_buf()).await {
+        match tokio::time::timeout(STREAM_AFTER_PAUSE, php.reader().fill_buf()).await {
             Err(_) => break,
             Ok(Err(e)) => {
-                pools.release(lease, None).await;
+                php.release(false).await;
                 return text(
                     StatusCode::BAD_GATEWAY,
                     &format!("PHPev: php-cgi connection failed: {e}"),
@@ -711,12 +720,12 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
             }
             Ok(Ok(_)) => {}
         }
-        match fastcgi::read_event(&mut reader).await {
+        match php.next_event().await {
             Ok(Event::Stdout(data)) => body_buf.extend_from_slice(&data),
             Ok(Event::Stderr(data)) => log_warn!("php stderr: {}", String::from_utf8_lossy(&data).trim()),
             Ok(Event::End { .. }) => ended = true,
             Err(e) => {
-                pools.release(lease, None).await;
+                php.release(false).await;
                 return text(
                     StatusCode::BAD_GATEWAY,
                     &format!("PHPev: php-cgi connection failed: {e}"),
@@ -739,7 +748,7 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
     }
 
     if ended {
-        pools.release(lease, Some(reader.into_inner())).await;
+        php.release(true).await;
         let has_length = head
             .headers
             .iter()
@@ -750,6 +759,7 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
         return builder.body(full(body_buf)).unwrap_or_else(|_| internal());
     }
 
+    let (lease, mut reader) = php.into_parts();
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     let first_chunk = Bytes::from(body_buf);
     let pools = pools.clone();
@@ -780,6 +790,119 @@ async fn run_php(pools: &Arc<Pools>, mut lease: Lease, req: Request<Incoming>, c
         }
     });
     builder.body(ChannelBody(rx).boxed()).unwrap_or_else(|_| internal())
+}
+
+/// The lease and FastCGI connection of a request sent to PHP. hyper drops the
+/// request of a client that went away; dropped like that while PHP is still at
+/// work, this hands the connection to `drain`, so the worker normally takes no
+/// new request before PHP has finished this one (exceptions: a script that
+/// streams is cut off after `DRAIN_OUTPUT_GRACE`, and see `drainable`).
+struct Running {
+    pools: Arc<Pools>,
+    /// Present until `release` or `into_parts`.
+    io: Option<(Lease, BufReader<TcpStream>)>,
+    /// The request was sent completely and no record is half read
+    /// (`read_event` is not cancel-safe): only then can a drain take over.
+    /// Cancelled mid-record (PHP is writing at that very moment), the worker
+    /// is freed at once and PHP stops at its next write; accepted as rare.
+    drainable: bool,
+}
+
+impl Running {
+    fn reader(&mut self) -> &mut BufReader<TcpStream> {
+        &mut self.io.as_mut().expect("taken only by release or into_parts").1
+    }
+
+    /// The next record; call only once the request was sent completely. The
+    /// wait for data (PHP at work) is the drainable part.
+    async fn next_event(&mut self) -> io::Result<Event> {
+        let reader = &mut self.io.as_mut().expect("taken only by release or into_parts").1;
+        self.drainable = true;
+        let ready = reader.fill_buf().await.map(|_| ());
+        self.drainable = false;
+        ready?;
+        let event = fastcgi::read_event(reader).await;
+        // After END_REQUEST there is nothing left to drain.
+        self.drainable = matches!(event, Ok(Event::Stdout(_) | Event::Stderr(_)));
+        event
+    }
+
+    /// Gives the worker back, with the connection only if the response was
+    /// read to the end.
+    async fn release(self, keep_conn: bool) {
+        let pools = self.pools.clone();
+        let (lease, reader) = self.into_parts();
+        pools.release(lease, keep_conn.then(|| reader.into_inner())).await;
+    }
+
+    fn into_parts(mut self) -> (Lease, BufReader<TcpStream>) {
+        self.io.take().expect("taken only by release or into_parts")
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Not drainable: dropping both closes the connection and frees the worker.
+        let Some((lease, reader)) = self.io.take().filter(|_| self.drainable) else {
+            return;
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(drain(self.pools.clone(), lease, reader));
+        }
+    }
+}
+
+/// Reads a cancelled request to its end in the background, then gives the
+/// worker back, with the connection if PHP ended the request.
+async fn drain(pools: Arc<Pools>, lease: Lease, mut reader: BufReader<TcpStream>) {
+    let name = format!("php-cgi {} #{}", lease.version, lease.id);
+    log_info!("{name}: browser left; letting the script finish");
+    let started = Instant::now();
+    let drained = discard_until_end(&mut reader, DRAIN_OUTPUT_GRACE).await;
+    let secs = started.elapsed().as_secs_f64();
+    match drained {
+        Drained::Ended => log_info!("{name}: script finished after {secs:.1}s; connection kept"),
+        Drained::Cut => log_info!("{name}: script still streaming after {secs:.1}s; connection cut"),
+        Drained::Lost => log_info!("{name}: connection lost after {secs:.1}s"),
+    }
+    let conn = (drained == Drained::Ended).then(|| reader.into_inner());
+    pools.release(lease, conn).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// END_REQUEST arrived: the connection is ready for the next request.
+    Ended,
+    /// Output without END_REQUEST for the whole grace: streaming to nobody.
+    Cut,
+    /// Read error.
+    Lost,
+}
+
+/// Reads and drops records until END_REQUEST. No time limit while PHP is
+/// silent: a heavy report or import may run for many minutes. Once output
+/// arrives, END_REQUEST must follow within `grace` (counted from the first
+/// output, not reset by more), else the script streams to nobody.
+async fn discard_until_end<R: AsyncRead + Unpin>(reader: &mut R, grace: Duration) -> Drained {
+    let mut deadline = None;
+    loop {
+        let next = fastcgi::read_event(&mut *reader);
+        let event = match deadline {
+            None => next.await,
+            Some(at) => match tokio::time::timeout_at(at, next).await {
+                Ok(event) => event,
+                Err(_) => return Drained::Cut,
+            },
+        };
+        match event {
+            Ok(Event::Stdout(_)) => {
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+            }
+            Ok(Event::Stderr(data)) => log_warn!("php stderr: {}", String::from_utf8_lossy(&data).trim()),
+            Ok(Event::End { .. }) => return Drained::Ended,
+            Err(_) => return Drained::Lost,
+        }
+    }
 }
 
 async fn send_request(
@@ -922,6 +1045,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::pool::tests::{with_pools, TempDir, VERSION};
 
     fn segs(p: &str) -> Option<Vec<String>> {
         sanitize(p)
@@ -982,5 +1106,269 @@ mod tests {
             Target::Php { .. }
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// One FastCGI record of `kind` (3 END_REQUEST, 6 STDOUT, 7 STDERR) for request 1.
+    fn record(kind: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![1, kind, 0, 1];
+        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_waits_out_silence_but_not_endless_output() {
+        let grace = Duration::from_millis(200);
+
+        // Silent (stderr aside) far longer than the grace, then done: read to the end.
+        let (mut php, mut conn) = tokio::io::duplex(1024);
+        let script = tokio::spawn(async move {
+            php.write_all(&record(7, b"notice")).await.unwrap();
+            tokio::time::sleep(grace * 3).await;
+            php.write_all(&record(6, b"out")).await.unwrap();
+            tokio::time::sleep(grace / 4).await;
+            php.write_all(&record(3, &[0; 8])).await.unwrap();
+            php
+        });
+        assert_eq!(discard_until_end(&mut conn, grace).await, Drained::Ended);
+        drop(script.await.unwrap());
+
+        // Output that does not end within the grace: given up.
+        let (mut php, mut conn) = tokio::io::duplex(1024);
+        php.write_all(&record(6, b"tick")).await.unwrap();
+        let started = Instant::now();
+        assert_eq!(discard_until_end(&mut conn, grace).await, Drained::Cut);
+        assert!(started.elapsed() >= grace);
+
+        // Connection lost.
+        drop(php);
+        assert_eq!(discard_until_end(&mut conn, grace).await, Drained::Lost);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_grace_is_not_reset_by_more_output() {
+        let grace = Duration::from_millis(200);
+        // Output every half grace for three graces, then END_REQUEST.
+        let (mut php, mut conn) = tokio::io::duplex(4096);
+        let script = tokio::spawn(async move {
+            for _ in 0..6 {
+                php.write_all(&record(6, b"tick")).await.unwrap();
+                tokio::time::sleep(grace / 2).await;
+            }
+            php.write_all(&record(3, &[0; 8])).await.unwrap();
+            php
+        });
+        let started = Instant::now();
+        assert_eq!(discard_until_end(&mut conn, grace).await, Drained::Cut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= grace && elapsed < grace * 2,
+            "cut after one grace, not {elapsed:?}"
+        );
+        drop(script.await.unwrap());
+    }
+
+    /// Needs PHP 7.4.33 in the PHPev home (`cargo test -- --ignored`); runs
+    /// scripts from a temp folder on php-cgi workers it stops at the end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn cancelled_requests_are_drained_on_real_php_cgi() {
+        // Removed after `with_pools` stopped php-cgi, also when the test fails.
+        let dir = TempDir::new("phpev-drain");
+        let path = dir.0.clone();
+        with_pools(move |pools| cancelled_requests(pools, path)).await;
+    }
+
+    async fn cancelled_requests(pools: Arc<Pools>, dir: PathBuf) {
+        let layout = Layout::resolve().unwrap();
+        let script = |name: &str, code: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, code).unwrap();
+            path
+        };
+        let slow = script("slow.php", "<?php sleep(2); echo 'slow';");
+        // Runs 30 s unless something stops it.
+        let stream = script(
+            "stream.php",
+            "<?php for ($i = 0; $i < 300; $i++) { echo \"tick\\n\"; flush(); usleep(100000); }",
+        );
+        let fast = script("fast.php", "<?php echo 'fast';");
+        let settle = Duration::from_secs(5);
+
+        // Cancelled before the request went out: the worker is free at once, without the connection.
+        let lease = pools.acquire(&layout, VERSION).await.unwrap();
+        let conn = connect(lease.port).await;
+        drop(Running {
+            pools: pools.clone(),
+            io: Some((lease, BufReader::new(conn))),
+            drainable: false,
+        });
+        let c = pools
+            .wait_counts(VERSION, Duration::from_secs(1), |c| c.busy == 0)
+            .await;
+        assert_eq!((c.busy, c.kept), (0, 0));
+
+        // Cancelled while PHP works silently: the worker stays leased until the
+        // script ends, then comes back with its connection, which still works.
+        let mut php = start(&pools, &layout, &slow).await;
+        // Nothing but warnings (STDERR) while PHP sleeps.
+        let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+            while let Ok(Event::Stderr(_)) = php.next_event().await {}
+        })
+        .await;
+        assert!(quiet.is_err() && php.drainable);
+        drop(php);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(pools.counts(VERSION).await.busy, 1, "still draining");
+        let c = pools.wait_counts(VERSION, settle, |c| c.busy == 0).await;
+        assert_eq!((c.busy, c.kept), (0, 1));
+        let mut leases = [
+            pools.acquire(&layout, VERSION).await.unwrap(),
+            pools.acquire(&layout, VERSION).await.unwrap(),
+        ];
+        let kept = leases
+            .iter_mut()
+            .find_map(|l| l.conn.take())
+            .expect("a kept connection");
+        assert_eq!(run(kept, &fast).await, "fast");
+        for lease in leases {
+            pools.release(lease, None).await;
+        }
+
+        // Cancelled while the script streams: cut off after the grace. PHP stops
+        // at its next write, so the worker takes a new request right away.
+        let mut php = start(&pools, &layout, &stream).await;
+        let first = loop {
+            match php.next_event().await {
+                Ok(Event::Stderr(_)) => continue,
+                other => break other,
+            }
+        };
+        assert!(matches!(first, Ok(Event::Stdout(_))));
+        let port = php.io.as_ref().unwrap().0.port;
+        let cancelled = Instant::now();
+        drop(php);
+        tokio::time::sleep(DRAIN_OUTPUT_GRACE / 2).await;
+        assert_eq!(pools.counts(VERSION).await.busy, 1, "within the grace");
+        let c = pools.wait_counts(VERSION, settle, |c| c.busy == 0).await;
+        assert_eq!((c.busy, c.kept), (0, 0));
+        assert!(cancelled.elapsed() >= DRAIN_OUTPUT_GRACE);
+        let answer = tokio::time::timeout(settle, run(connect(port).await, &fast)).await;
+        assert_eq!(answer.expect("the streaming script was stopped"), "fast");
+    }
+
+    /// Needs PHP 7.4.33 in the PHPev home (`cargo test -- --ignored`). The
+    /// original bug's path: the browser closes the connection while PHP runs,
+    /// hyper drops `run_php`, and the worker must still come back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn a_closed_browser_connection_is_drained_through_hyper() {
+        let dir = TempDir::new("phpev-hyper-drain");
+        let path = dir.0.clone();
+        with_pools(move |pools| closed_browser(pools, path)).await;
+    }
+
+    async fn closed_browser(pools: Arc<Pools>, dir: PathBuf) {
+        let layout = Layout::resolve().unwrap();
+        std::fs::write(dir.join("slow.php"), "<?php sleep(2); echo 'slow';").unwrap();
+        pools.ensure_min(&layout, VERSION).await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let pools = pools.clone();
+            async move {
+                let (stream, remote) = listener.accept().await.unwrap();
+                let service = service_fn(move |req| {
+                    let (pools, layout, dir) = (pools.clone(), layout.clone(), dir.clone());
+                    async move {
+                        let script = dir.join("slow.php");
+                        let lease = pools.acquire(&layout, VERSION).await.unwrap();
+                        let ctx = PhpRequest {
+                            docroot: &dir,
+                            script: &script,
+                            script_name: "/slow.php".into(),
+                            path_info: String::new(),
+                            query: None,
+                            env: Vec::new(),
+                            host: "drain.test",
+                            remote,
+                            https: false,
+                            server_port: port,
+                        };
+                        Ok::<_, Infallible>(run_php(&pools, lease, req, ctx).await)
+                    }
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+            }
+        });
+
+        let mut browser = connect(port).await;
+        browser
+            .write_all(b"GET /slow.php HTTP/1.1\r\nHost: drain.test\r\n\r\n")
+            .await
+            .unwrap();
+        let c = pools
+            .wait_counts(VERSION, Duration::from_secs(2), |c| c.busy == 1)
+            .await;
+        assert_eq!(c.busy, 1, "PHP runs the request");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(browser);
+        let served = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("hyper saw the browser leave");
+        assert!(served.unwrap().is_err(), "the request was cut off, not answered");
+        assert_eq!(pools.counts(VERSION).await.busy, 1, "the worker waits for the script");
+        let c = pools
+            .wait_counts(VERSION, Duration::from_secs(5), |c| c.busy == 0)
+            .await;
+        assert_eq!((c.busy, c.kept), (0, 1));
+    }
+
+    async fn connect(port: u16) -> TcpStream {
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap()
+    }
+
+    fn params(script: &Path) -> Params {
+        let mut p = Params::default();
+        p.add("GATEWAY_INTERFACE", "CGI/1.1")
+            .add("SERVER_PROTOCOL", "HTTP/1.1")
+            .add("REQUEST_METHOD", "GET")
+            .add("SCRIPT_FILENAME", script.to_string_lossy().as_bytes())
+            .add("REDIRECT_STATUS", "200");
+        p
+    }
+
+    /// Leases a worker and sends it a GET for `script`.
+    async fn start(pools: &Arc<Pools>, layout: &Layout, script: &Path) -> Running {
+        let mut lease = pools.acquire(layout, VERSION).await.unwrap();
+        let mut conn = match lease.conn.take() {
+            Some(c) => c,
+            None => connect(lease.port).await,
+        };
+        send_request(&mut conn, &params(script), None, None).await.unwrap();
+        Running {
+            pools: pools.clone(),
+            io: Some((lease, BufReader::new(conn))),
+            drainable: false,
+        }
+    }
+
+    /// Runs `script` on `conn` and returns the body PHP sent.
+    async fn run(mut conn: TcpStream, script: &Path) -> String {
+        send_request(&mut conn, &params(script), None, None).await.unwrap();
+        let mut reader = BufReader::new(conn);
+        let mut out = Vec::new();
+        loop {
+            match fastcgi::read_event(&mut reader).await.unwrap() {
+                Event::Stdout(data) => out.extend_from_slice(&data),
+                Event::Stderr(_) => {}
+                Event::End { .. } => break,
+            }
+        }
+        let (_, at) = fastcgi::parse_head(&out).expect("CGI head");
+        String::from_utf8_lossy(&out[at..]).into_owned()
     }
 }
