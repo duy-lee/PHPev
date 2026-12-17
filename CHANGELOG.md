@@ -4,6 +4,48 @@ All notable changes to PHPev are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-17
+
+PHP sites keep answering under load: a request the browser cancels no longer holds a PHP worker
+for good, and how many PHP requests run at the same time is now a setting (16 by default).
+Settings can also check for a new PHPev at once.
+
+### Install
+
+Download `phpev-1.1.0-setup.exe` below and run it. It installs over an earlier version;
+your PHP versions, databases and settings stay in the PHPev home and are not touched.
+
+Or use the zip: download `phpev-1.1.0-windows-x64.zip`, right-click it → **Properties** →
+**Unblock**, extract it, run `.\phpev.exe setup` in that folder, then open a new terminal.
+
+The files are not code-signed yet, so Windows may warn about them (**More info → Run anyway**).
+
+### Added
+
+- **Maximum PHP workers**: Settings › Sites sets how many PHP requests run at the same time for
+  each PHP version, from 1 to 128 (`php_workers` in `config.toml`). It applies at once, without a
+  restart. Lowering it never stops a running request: extra workers stop when their script ends
+  or after a minute without work.
+- **Check for updates now**: Settings › General › Check for updates has a **Check now** button
+  that asks GitHub at once and says whether a newer PHPev is out.
+
+### Changed
+
+- PHP runs up to 16 requests at the same time per version by default, instead of one per CPU
+  core and at most 8.
+- The update check also runs at every start of PHPev, not only once a day, so a new release
+  shows after a restart or the next sign-in.
+
+### Fixed
+
+- **`PHPev: all 8 PHP 7.4.33 workers stayed busy for 30s` that never went away**: reloading a
+  page or closing a tab while its PHP script ran kept that PHP worker busy for good, so after a
+  few of them every request on that PHP version failed until PHPev restarted. The script now
+  runs to its end and the worker takes the next request; a script that keeps streaming output
+  (server-sent events, for example) is cut 2 seconds after the browser leaves, as with Apache.
+- A request waiting for a free PHP worker while `php.ini` was being saved no longer fails: it
+  waits for PHP to restart.
+
 ## [1.0.0] - 2026-11-16
 
 The first stable release. Since 1.0.0-rc.1: a redesigned dashboard, the requests of each site,
@@ -258,6 +300,7 @@ See the [README](https://github.com/duy-lee/PHPev#readme) for the full guide.
 - Only MariaDB is supported (no MySQL); no Xdebug toggle, Node.js, Redis or mail catcher yet.
 - Tested mainly on Windows 11. Please report problems on other setups.
 
+[1.1.0]: https://github.com/duy-lee/PHPev/releases/tag/v1.1.0
 [1.0.0]: https://github.com/duy-lee/PHPev/releases/tag/v1.0.0
 [1.0.0-rc.1]: https://github.com/duy-lee/PHPev/releases/tag/v1.0.0-rc.1
 [0.1.2]: https://github.com/duy-lee/PHPev/releases/tag/v0.1.2
