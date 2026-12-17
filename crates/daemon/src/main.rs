@@ -36,7 +36,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use phpev_core::config::Config;
+use phpev_core::config::{Config, PHP_WORKERS_MAX, PHP_WORKERS_MIN};
 use phpev_core::ipc::{self, Request, Response};
 use phpev_core::layout::Layout;
 use phpev_core::state::State;
@@ -124,12 +124,21 @@ async fn run(layout: Layout) -> io::Result<()> {
         log_warn!("could not move the old Composer files: {e}");
     }
 
+    // Most php-cgi workers per PHP version; the Settings page changes it live.
+    let config = Config::load(&layout.config_file()).unwrap_or_default();
+    if let Some(n) = config.php_workers.filter(|&n| n != i64::from(config.php_workers())) {
+        log_warn!(
+            "php_workers = {n} in config.toml is outside {PHP_WORKERS_MIN}-{PHP_WORKERS_MAX}; using {}",
+            config.php_workers()
+        );
+    }
+
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<ShutdownRequest>();
     let daemon = Arc::new(Daemon {
         layout,
         started: Instant::now(),
         db: Mutex::new(None),
-        pools: Arc::new(Pools::default()),
+        pools: Arc::new(Pools::new(config.php_workers().into())),
         metrics: Arc::new(metrics::Metrics::default()),
         router: std::sync::Mutex::new(ipc::RouterStatus::default()),
         http_router: std::sync::Mutex::new(None),

@@ -2,17 +2,19 @@
 //!
 //! php-cgi on Windows serves one request at a time and never forks, so the
 //! router leases a whole worker per request. A pool starts with `POOL_MIN`
-//! workers, grows to `max_workers()` while every worker is busy, shrinks back
-//! after `SHRINK_AFTER` idle, and stops entirely after `POOL_IDLE_STOP` unused.
+//! workers, grows to the configured maximum (`php_workers`) while every worker
+//! is busy, shrinks back after `SHRINK_AFTER` idle, and stops entirely after
+//! `POOL_IDLE_STOP` unused.
 
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use phpev_core::config::PHP_WORKERS_DEFAULT;
 use phpev_core::layout::Layout;
 use phpev_core::{ipc, php, procinfo};
 use tokio::net::TcpStream;
@@ -23,11 +25,11 @@ use crate::log::log_info;
 use crate::services::CREATE_NO_WINDOW;
 use crate::supervise::{free_port, stop_all, wait_listening, Supervised};
 
+/// Workers kept warm per version (fewer if the maximum is lower).
 pub const POOL_MIN: usize = 2;
-const POOL_MAX_CAP: usize = 8;
 /// A pool unused this long is stopped entirely.
 pub const POOL_IDLE_STOP: Duration = Duration::from_secs(10 * 60);
-/// Extra workers idle this long are stopped (down to `POOL_MIN`).
+/// Extra workers idle this long are stopped (down to `min_workers`).
 const SHRINK_AFTER: Duration = Duration::from_secs(60);
 /// How long a request waits for a free worker before 503.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,13 +37,6 @@ const PHP_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// A waiting request looks for a free worker at least this often: `notify_one`
 /// keeps one wake-up at most, so two releases close together can miss a waiter.
 const ACQUIRE_RECHECK: Duration = Duration::from_secs(1);
-
-/// min(logical CPUs, 8)
-pub fn max_workers() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(POOL_MIN, POOL_MAX_CAP)
-}
 
 struct Worker {
     id: u64,
@@ -84,21 +79,53 @@ impl Drop for Lease {
     }
 }
 
-#[derive(Default)]
 pub struct Pools {
     pools: Mutex<HashMap<String, Pool>>,
     next_id: AtomicU64,
+    /// Most workers per version (`php_workers`), changed live by the dashboard.
+    max: AtomicUsize,
+}
+
+/// The default `php_workers`; the daemon builds its pools with `Pools::new`.
+impl Default for Pools {
+    fn default() -> Self {
+        Self::new(PHP_WORKERS_DEFAULT.into())
+    }
 }
 
 impl Pools {
+    pub fn new(max: usize) -> Self {
+        Self {
+            pools: Mutex::default(),
+            next_id: AtomicU64::default(),
+            max: AtomicUsize::new(max.max(1)),
+        }
+    }
+
+    fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    /// Applies at once, also to requests already waiting: no more requests run
+    /// at the same time. Busy workers are never stopped: one above the maximum
+    /// stops once PHP has ended its request (`free`), an idle one after
+    /// `SHRINK_AFTER` (`reap_idle`).
+    pub fn set_max(&self, max: usize) {
+        self.max.store(max.max(1), Ordering::Relaxed);
+    }
+
+    /// Workers kept warm: `POOL_MIN`, but never more than the maximum.
+    fn min_workers(&self) -> usize {
+        POOL_MIN.min(self.max())
+    }
+
     /// Leases an idle worker of `version` (an installed directory name),
     /// starting the pool or another worker if needed, else waiting.
     pub async fn acquire(self: &Arc<Self>, layout: &Layout, version: &str) -> io::Result<Lease> {
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
-        let max = max_workers();
         self.ensure_min(layout, version).await?;
         loop {
-            let (freed, grow) = {
+            let (freed, grow, busy) = {
                 let mut pools = self.pools.lock().await;
                 let Some(pool) = pools.get_mut(version) else {
                     // Stopped meanwhile (php.ini saved): start it again, within the deadline.
@@ -110,11 +137,18 @@ impl Pools {
                     continue;
                 };
                 pool.last_used = Instant::now();
-                if let Some(w) = pool
-                    .workers
-                    .iter_mut()
-                    .find(|w| !w.busy && w.sup.shared.pid().is_some())
-                {
+                // Read on every pass: the maximum may change while a request waits.
+                let max = self.max();
+                let busy = pool.workers.iter().filter(|w| w.busy).count();
+                // Idle workers left from a higher maximum serve no more than the new one.
+                let idle = if busy < max {
+                    pool.workers
+                        .iter_mut()
+                        .find(|w| !w.busy && w.sup.shared.pid().is_some())
+                } else {
+                    None
+                };
+                if let Some(w) = idle {
                     w.busy = true;
                     return Ok(Lease {
                         version: version.to_owned(),
@@ -129,7 +163,7 @@ impl Pools {
                     // No await before `add_worker` spawns the start: cancelled there, it would stay counted.
                     pool.spawning += 1;
                 }
-                (pool.freed.clone(), grow)
+                (pool.freed.clone(), grow, busy)
             };
 
             if grow {
@@ -144,7 +178,7 @@ impl Pools {
             if left.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("all {max} PHP {version} workers stayed busy for {ACQUIRE_TIMEOUT:?}"),
+                    format!("all {busy} PHP {version} workers stayed busy for {ACQUIRE_TIMEOUT:?}"),
                 ));
             }
             let _ = tokio::time::timeout(left.min(ACQUIRE_RECHECK), freed.notified()).await;
@@ -164,7 +198,19 @@ impl Pools {
         let Some(pool) = pools.get_mut(version) else {
             return;
         };
-        if let Some(w) = pool.workers.iter_mut().find(|w| w.id == id) {
+        if let Some(i) = pool.workers.iter().position(|w| w.id == id) {
+            // Above a maximum lowered meanwhile: stop it, but only once PHP has
+            // ended the request (the connection comes back only then). Without
+            // it the script may still run, so the worker idles until `reap_idle`.
+            if conn.is_some() && pool.workers.len() > self.max() {
+                let sup = pool.workers.remove(i).sup;
+                log_info!("php-cgi pool {version} shrank to {} workers", pool.workers.len());
+                tokio::spawn(sup.stop());
+                // One busy worker fewer: a waiter may take an idle one now.
+                pool.freed.notify_one();
+                return;
+            }
+            let w = &mut pool.workers[i];
             w.busy = false;
             w.conn = conn;
             w.idle_since = Instant::now();
@@ -184,7 +230,7 @@ impl Pools {
                     freed: Arc::new(Notify::new()),
                 });
                 pool.last_used = Instant::now();
-                if pool.workers.len() + pool.spawning >= POOL_MIN {
+                if pool.workers.len() + pool.spawning >= self.min_workers() {
                     return Ok(pool.workers.len());
                 }
                 // No await before `add_worker` spawns the start: cancelled there, it would stay counted.
@@ -268,6 +314,7 @@ impl Pools {
     /// Periodic housekeeping: stop unused pools, shrink idle extra workers.
     pub async fn reap_idle(&self) {
         let mut to_stop = Vec::new();
+        let min = self.min_workers();
         {
             let mut pools = self.pools.lock().await;
             pools.retain(|version, pool| {
@@ -276,7 +323,7 @@ impl Pools {
                     to_stop.extend(pool.workers.drain(..).map(|w| w.sup));
                     return false;
                 }
-                while pool.workers.len() > POOL_MIN {
+                while pool.workers.len() > min {
                     let Some(i) = pool
                         .workers
                         .iter()
@@ -369,6 +416,7 @@ async fn spawn_php_cgi(dir: &Path, ini_dir: &Path) -> io::Result<(Child, u16)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::future::Future;
+    use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use std::pin::pin;
     use std::task::Poll;
@@ -506,7 +554,7 @@ pub(crate) mod tests {
             php::installed(&layout).iter().any(|v| v == VERSION),
             "PHP {VERSION} installed"
         );
-        assert!(max_workers() >= 4, "the pool must be able to grow to 4 workers");
+        assert!(pools.max() >= 4, "the pool must be able to grow to 4 workers");
         let counts = |workers, busy, spawning| Counts {
             workers,
             busy,
@@ -593,7 +641,7 @@ pub(crate) mod tests {
     }
 
     /// Needs PHP 7.4.33 in the PHPev home (`cargo test -- --ignored`); starts
-    /// `max_workers()` php-cgi workers and stops them all at the end.
+    /// 4 php-cgi workers and stops them all at the end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn a_waiting_request_survives_a_pool_restart() {
@@ -602,8 +650,9 @@ pub(crate) mod tests {
 
     async fn waiter_and_restart(pools: Arc<Pools>) {
         let layout = Layout::resolve().unwrap();
+        pools.set_max(4);
         let mut full = Vec::new();
-        for _ in 0..max_workers() {
+        for _ in 0..pools.max() {
             full.push(pools.acquire(&layout, VERSION).await.unwrap());
         }
         let old: Vec<u64> = full.iter().map(|l| l.id).collect();
@@ -630,5 +679,98 @@ pub(crate) mod tests {
         };
         assert_eq!(pools.counts(VERSION).await, expected);
         drop(full);
+    }
+
+    #[test]
+    fn the_maximum_is_at_least_one_and_caps_the_warm_workers() {
+        assert_eq!(Pools::default().max(), usize::from(PHP_WORKERS_DEFAULT));
+        assert_eq!(Pools::new(0).max(), 1);
+        let pools = Pools::new(16);
+        pools.set_max(0);
+        assert_eq!(pools.max(), 1);
+        assert_eq!(pools.min_workers(), 1);
+        pools.set_max(8);
+        assert_eq!(pools.min_workers(), POOL_MIN);
+    }
+
+    /// Needs PHP 7.4.33 in the PHPev home (`cargo test -- --ignored`); starts
+    /// up to 4 php-cgi workers and stops them all at the end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn a_changed_maximum_applies_to_a_running_pool() {
+        with_pools(changed_maximum).await;
+    }
+
+    async fn changed_maximum(pools: Arc<Pools>) {
+        let layout = Layout::resolve().unwrap();
+        let counts = |workers, busy| Counts {
+            workers,
+            busy,
+            kept: 0,
+            spawning: 0,
+        };
+        let acquire = || {
+            let (pools, layout) = (pools.clone(), layout.clone());
+            tokio::spawn(async move { pools.acquire(&layout, VERSION).await })
+        };
+        let served = |waiter: tokio::task::JoinHandle<io::Result<Lease>>| async move {
+            tokio::time::timeout(Duration::from_secs(3), waiter)
+                .await
+                .expect("served within the next re-check")
+                .unwrap()
+                .unwrap()
+        };
+        let parked = |waiter: &tokio::task::JoinHandle<io::Result<Lease>>| !waiter.is_finished();
+
+        pools.set_max(3);
+        let mut leases = Vec::new();
+        for _ in 0..3 {
+            leases.push(pools.acquire(&layout, VERSION).await.unwrap());
+        }
+        assert_eq!(pools.counts(VERSION).await, counts(3, 3));
+
+        // Lowered: busy workers keep running. Given back without a connection
+        // (PHP may still run the script), a worker idles; given back with one
+        // (PHP ended the request), it stops while the pool is above the maximum.
+        pools.set_max(1);
+        assert_eq!(pools.counts(VERSION).await, counts(3, 3));
+        pools.release(leases.pop().unwrap(), None).await;
+        assert_eq!(pools.counts(VERSION).await, counts(3, 2));
+        for lease in leases {
+            let conn = TcpStream::connect((Ipv4Addr::LOCALHOST, lease.port)).await.unwrap();
+            pools.release(lease, Some(conn)).await;
+        }
+        assert_eq!(pools.counts(VERSION).await, counts(1, 0));
+
+        // Idle workers left from a higher maximum serve no more than the new one.
+        pools.set_max(3);
+        let mut leases = Vec::new();
+        for _ in 0..3 {
+            leases.push(pools.acquire(&layout, VERSION).await.unwrap());
+        }
+        for lease in leases {
+            pools.release(lease, None).await;
+        }
+        assert_eq!(pools.counts(VERSION).await, counts(3, 0));
+        pools.set_max(1);
+        let first = pools.acquire(&layout, VERSION).await.unwrap();
+        let waiter = acquire();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(parked(&waiter), "one request at a time, though 2 workers idle");
+        pools.release(first, None).await;
+        let second = served(waiter).await;
+
+        // Raised: an idle worker serves at once; with all busy, a waiter grows the pool.
+        pools.set_max(3);
+        let third = pools.acquire(&layout, VERSION).await.unwrap();
+        let fourth = pools.acquire(&layout, VERSION).await.unwrap();
+        assert_eq!(pools.counts(VERSION).await, counts(3, 3));
+        let waiter = acquire();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(parked(&waiter), "parked on a full pool");
+        pools.set_max(4);
+        let fifth = served(waiter).await;
+        assert_eq!(pools.counts(VERSION).await, counts(4, 4));
+        drop((second, third, fourth, fifth));
     }
 }

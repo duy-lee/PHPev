@@ -85,6 +85,13 @@ function Sites({ s, reload }) {
     });
     if (ok) act(api('PUT', '/settings/tld', { tld: wanted }), reload);
   };
+  // Applies at once, no restart; the daemon checks the range again.
+  const [workers, setWorkers] = useState(String(s.php_workers));
+  useEffect(() => setWorkers(String(s.php_workers)), [s.php_workers]);
+  const wantedWorkers = Number(workers);
+  const canApplyWorkers = Number.isInteger(wantedWorkers) && wantedWorkers !== s.php_workers
+    && wantedWorkers >= s.php_workers_min && wantedWorkers <= s.php_workers_max;
+  const applyWorkers = () => canApplyWorkers && act(api('PUT', '/settings/php-workers', { workers: wantedWorkers }), reload);
   return html`
     <section class="card">
       <${SetRow} icon="globe" title=${t('settings.tld')} desc=${t('settings.tld_hint', { tld: s.tld })}>
@@ -92,6 +99,12 @@ function Sites({ s, reload }) {
           <input aria-label=${t('settings.tld')} value=${tld} spellcheck="false" onInput=${(e) => setTld(e.target.value)}
             onKeyDown=${(e) => e.key === 'Enter' && applyTld()} /></label>
         <button class="btn sm" disabled=${tld.trim().replace(/^\./, '').toLowerCase() === s.tld} onClick=${applyTld}>${t('settings.apply')}</button>
+      </${SetRow}>
+      <${SetRow} icon="cpu" title=${t('settings.php_workers')} desc=${t('settings.php_workers_hint')}>
+        <label class="field port">
+          <input class="mono" type="number" min=${s.php_workers_min} max=${s.php_workers_max} step="1" aria-label=${t('settings.php_workers')}
+            value=${workers} onInput=${(e) => setWorkers(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && applyWorkers()} /></label>
+        <button class="btn sm" disabled=${!canApplyWorkers} onClick=${applyWorkers}>${t('settings.apply')}</button>
       </${SetRow}>
     </section>`;
 }

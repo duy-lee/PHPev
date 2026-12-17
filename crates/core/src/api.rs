@@ -545,6 +545,11 @@ pub struct SettingsInfo {
     /// `en`, `vi` or `system`.
     pub language: String,
     pub tld: String,
+    /// Most php-cgi workers per PHP version (PHP requests that run at once).
+    pub php_workers: u16,
+    /// Allowed range of `php_workers`.
+    pub php_workers_min: u16,
+    pub php_workers_max: u16,
     pub ports: crate::config::Ports,
     /// The local certificate authority exists (HTTPS was turned on once).
     pub ca_exists: bool,
@@ -602,6 +607,13 @@ pub struct UrlRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TldRequest {
     pub tld: String,
+}
+
+/// `PUT /settings/php-workers`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhpWorkersRequest {
+    /// Any integer, so the daemon answers one outside the range with a clear message.
+    pub workers: i64,
 }
 
 /// Result of a change that may restart PHPev (ports, TLD).

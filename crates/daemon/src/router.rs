@@ -106,6 +106,8 @@ impl Router {
             return (c.config.clone(), c.sites.clone()); // mid-write or invalid: keep the last good one
         };
         let sites = Arc::new(sites::all(&config));
+        // `php_workers` may have been edited by hand while PHPev runs.
+        self.pools.set_max(config.php_workers().into());
         let config = Arc::new(config);
         // A pinned PHP version may have changed with the config.
         self.versions.lock().unwrap_or_else(|e| e.into_inner()).clear();
