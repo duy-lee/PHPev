@@ -953,6 +953,15 @@ async fn route(d: &Dashboard, req: Request<Incoming>, path: &str) -> Result<Resp
             blocking(move || update::modify(&l, |u| u.skipped = u.latest.clone())).await?;
             message(tr("msg.update_skipped", &[]))
         }
+        // "Check now" in Settings: asks GitHub at once, whatever the time of the last check.
+        (Method::POST, ["update", "check"]) => {
+            let l = layout.clone();
+            let state = blocking(move || update::check(&l)).await?;
+            match state.latest.filter(|v| update::is_newer(v, update::CURRENT)) {
+                Some(v) => message(tr("msg.update_available", &[("version", &v)])),
+                None => message(tr("msg.update_latest", &[("version", &update::CURRENT)])),
+            }
+        }
 
         // ---- settings
         (Method::GET, ["settings"]) => {

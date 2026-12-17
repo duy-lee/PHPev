@@ -19,8 +19,13 @@ const POLL: Duration = Duration::from_secs(60 * 60);
 pub fn spawn(daemon: Arc<Daemon>) {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_DELAY).await;
+        // The first check runs at every start, even if the day is not over, so a new release
+        // is seen after a restart or the next sign-in.
+        let mut start = true;
         loop {
-            check_soon(&daemon.layout);
+            let layout = daemon.layout.clone();
+            tokio::task::spawn_blocking(move || check_if_due(&layout, start));
+            start = false;
             tokio::time::sleep(POLL).await;
         }
     });
@@ -29,12 +34,13 @@ pub fn spawn(daemon: Arc<Daemon>) {
 /// Checks in the background if one is due and the check is on.
 pub fn check_soon(layout: &Layout) {
     let layout = layout.clone();
-    tokio::task::spawn_blocking(move || check_if_due(&layout));
+    tokio::task::spawn_blocking(move || check_if_due(&layout, false));
 }
 
-fn check_if_due(layout: &Layout) {
+/// `force`: check even if the last check is less than a day old.
+fn check_if_due(layout: &Layout, force: bool) {
     let on = Config::load(&layout.config_file()).is_ok_and(|c| c.ui.check_updates());
-    if !on || !update::load(layout).due(clock::now_secs()) {
+    if !on || !(force || update::load(layout).due(clock::now_secs())) {
         return;
     }
     let state = match update::check(layout) {

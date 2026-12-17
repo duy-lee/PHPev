@@ -27,6 +27,11 @@ const size = (bytes) =>
 function General({ s, reload }) {
   const [{ data: editors }, reloadEditors] = useApi('/editors');
   const save = (change) => act(api('PUT', '/settings/general', change), reload);
+  const [checking, setChecking] = useState(false);
+  const checkNow = () => {
+    setChecking(true);
+    act(api('POST', '/update/check')).finally(() => setChecking(false));
+  };
   // Shown at once; the topbar button may also have changed it since the page loaded.
   const [shown, setShown] = useState(s.theme);
   useEffect(() => setShown(s.theme), [s.theme]);
@@ -45,6 +50,7 @@ function General({ s, reload }) {
       <${Switch} label=${t('settings.tray')} checked=${s.tray} onChange=${(on) => save({ tray: on })} />
     </${SetRow}>
     <${SetRow} icon="refresh-cw" title=${t('settings.updates')} desc=${t('settings.updates_hint')}>
+      <button class="btn sm" disabled=${checking} onClick=${checkNow}>${checking ? t('settings.update_checking') : t('settings.update_check')}</button>
       <${Switch} label=${t('settings.updates')} checked=${s.check_updates} onChange=${(on) => save({ check_updates: on })} />
     </${SetRow}>
     <${SetRow} icon="sun-moon" title=${t('settings.theme')} desc=${t('settings.theme_hint')}>

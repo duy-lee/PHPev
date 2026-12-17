@@ -27,6 +27,7 @@ function change(method, path, body) {
   if (path === '/composer/install') return reply(200, startJob(`Installing Composer ${body.version ?? ''}`));
   if (path.endsWith('/export')) return reply(200, startJob(`Exporting ${body.name ?? 'database'}`));
   if (path === '/settings/ports' || path === '/settings/tld') return reply(200, { message: NOTHING, restarting: false });
+  if (path === '/update/check') return reply(200, { message: `PHPev ${get('/update').current} is the newest version` });
   return reply(200, { message: NOTHING });
 }
 
