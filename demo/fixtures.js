@@ -243,6 +243,7 @@ export function processes() {
 
 const settings = {
   version: VERSION, autostart: true, tray: true, theme: 'system', check_updates: true, language: 'en', tld: 'test',
+  php_workers: 16, php_workers_min: 1, php_workers_max: 128,
   ports: { http: 80, https: 443, mariadb: MARIADB_PORT, dashboard: 7600 },
   ca_exists: true, ca_trusted: true, secure_sites: SITE_LIST.filter((s) => s.secure).map((s) => s.name),
   defender_excluded: false, checks, home: HOME, config_file: `${HOME}\\config.toml`,

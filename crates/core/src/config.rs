@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Allowed range and default of `php_workers`.
+pub const PHP_WORKERS_MIN: u16 = 1;
+pub const PHP_WORKERS_MAX: u16 = 128;
+pub const PHP_WORKERS_DEFAULT: u16 = 16;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -20,6 +25,12 @@ pub struct Config {
     pub mariadb: Option<String>,
     /// TLD of the sites.
     pub tld: String,
+    /// Most php-cgi workers of one PHP version, i.e. PHP requests that run at
+    /// the same time; read it through [`Config::php_workers`]. Any integer, so
+    /// a hand-edited `-1` or `100000` is brought into range instead of making
+    /// the whole file unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub php_workers: Option<i64>,
     pub ports: Ports,
     /// Linked sites.
     pub sites: Vec<Site>,
@@ -123,6 +134,7 @@ impl Default for Config {
             composer: None,
             mariadb: None,
             tld: "localhost".into(),
+            php_workers: None,
             ports: Ports::default(),
             sites: Vec::new(),
             defender_excluded: false,
@@ -145,6 +157,15 @@ impl Default for Ports {
 }
 
 impl Config {
+    /// The most php-cgi workers per PHP version: `php_workers` (the default
+    /// when unset), a hand-edited value outside the allowed range brought into it.
+    pub fn php_workers(&self) -> u16 {
+        self.php_workers.map_or(PHP_WORKERS_DEFAULT, |n| {
+            // In range after the clamp, so the cast cannot truncate.
+            n.clamp(PHP_WORKERS_MIN.into(), PHP_WORKERS_MAX.into()) as u16
+        })
+    }
+
     /// True if PHPev added a Defender exclusion for project folder `dir`.
     pub fn is_defender_excluded(&self, dir: &Path) -> bool {
         self.sites
@@ -248,6 +269,54 @@ mod tests {
             ..Config::default()
         };
         let text = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn php_workers_default_when_unset() {
+        let cfg: Config = toml::from_str("php = \"7.4\"\n").unwrap();
+        assert_eq!(cfg.php_workers, None);
+        assert_eq!(cfg.php_workers(), PHP_WORKERS_DEFAULT);
+    }
+
+    #[test]
+    fn php_workers_out_of_range_is_clamped() {
+        let at = |n| Config {
+            php_workers: Some(n),
+            ..Config::default()
+        };
+        assert_eq!(at(-1).php_workers(), PHP_WORKERS_MIN);
+        assert_eq!(at(0).php_workers(), PHP_WORKERS_MIN);
+        assert_eq!(at(1).php_workers(), 1);
+        assert_eq!(at(40).php_workers(), 40);
+        assert_eq!(at(PHP_WORKERS_MAX.into()).php_workers(), PHP_WORKERS_MAX);
+        assert_eq!(at(5000).php_workers(), PHP_WORKERS_MAX);
+        assert_eq!(at(100_000).php_workers(), PHP_WORKERS_MAX);
+    }
+
+    #[test]
+    fn php_workers_out_of_range_still_loads() {
+        for text in ["php_workers = -1\n", "php_workers = 100000\n"] {
+            let cfg: Config = toml::from_str(text).unwrap();
+            assert!(cfg.php_workers.is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn php_workers_omitted_when_unset() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!text.contains("php_workers"), "{text}");
+    }
+
+    #[test]
+    fn php_workers_round_trip() {
+        let cfg = Config {
+            php: Some("7.4".into()),
+            php_workers: Some(32),
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("php_workers = 32"), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), cfg);
     }
 

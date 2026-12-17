@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use phpev_core::api::{GeneralSettings, SettingsInfo, StorageItem};
-use phpev_core::config::{self, Config, Ports};
+use phpev_core::config::{self, Config, Ports, PHP_WORKERS_MAX, PHP_WORKERS_MIN};
 use phpev_core::layout::Layout;
 use phpev_core::{autostart, ca, doctor, elevate, ops, ports, sites};
 
@@ -25,6 +25,9 @@ pub fn info(layout: &Layout) -> io::Result<SettingsInfo> {
         check_updates: config.ui.check_updates(),
         language: config.ui.language.clone().unwrap_or_else(|| "system".into()),
         tld: config.tld.clone(),
+        php_workers: config.php_workers(),
+        php_workers_min: PHP_WORKERS_MIN,
+        php_workers_max: PHP_WORKERS_MAX,
         ports: config.ports.clone(),
         ca_exists: ca::exists(layout),
         ca_trusted,
@@ -145,6 +148,27 @@ pub fn check_ports(current: &Ports, wanted: &Ports) -> io::Result<()> {
     Ok(())
 }
 
+/// The most PHP workers per version the page asks for, if within the allowed range.
+pub fn check_php_workers(wanted: i64) -> io::Result<u16> {
+    match u16::try_from(wanted) {
+        Ok(n) if (PHP_WORKERS_MIN..=PHP_WORKERS_MAX).contains(&n) => Ok(n),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr(
+                "msg.php_workers_range",
+                &[("min", &PHP_WORKERS_MIN), ("max", &PHP_WORKERS_MAX)],
+            ),
+        )),
+    }
+}
+
+/// Saves the most PHP workers per version; the caller applies it to the running pools.
+pub fn set_php_workers(layout: &Layout, wanted: i64) -> io::Result<u16> {
+    let n = check_php_workers(wanted)?;
+    config::update(&layout.config_file(), |c| c.php_workers = Some(n.into()))?;
+    Ok(n)
+}
+
 /// Sizes of the folders PHPev fills (can take a moment for large databases).
 pub fn storage(layout: &Layout) -> Vec<StorageItem> {
     let item = |id: &str, path: &Path, clearable: bool| StorageItem {
@@ -243,6 +267,22 @@ mod tests {
     fn unchanged_ports_are_not_probed() {
         // The current ports are in use by PHPev itself; keeping them is fine.
         assert!(check_ports(&Ports::default(), &Ports::default()).is_ok());
+    }
+
+    #[test]
+    fn php_workers_within_range_are_accepted() {
+        assert_eq!(check_php_workers(1).unwrap(), 1);
+        assert_eq!(check_php_workers(16).unwrap(), 16);
+        assert_eq!(check_php_workers(128).unwrap(), 128);
+    }
+
+    #[test]
+    fn php_workers_outside_range_are_refused() {
+        for wanted in [0, -1, 129, 65_536, i64::MAX] {
+            let e = check_php_workers(wanted).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(e.to_string().contains("from 1 to 128"), "{e}");
+        }
     }
 
     #[test]

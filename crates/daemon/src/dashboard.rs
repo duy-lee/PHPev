@@ -1029,6 +1029,14 @@ async fn route(d: &Dashboard, req: Request<Incoming>, path: &str) -> Result<Resp
                 restarting: false,
             })
         }
+        (Method::PUT, ["settings", "php-workers"]) => {
+            let r: PhpWorkersRequest = body(req).await?;
+            let l = layout.clone();
+            let n = blocking(move || crate::settings::set_php_workers(&l, r.workers)).await?;
+            // From the next request on; busy workers finish, extra idle ones stop later.
+            d.daemon.pools.set_max(n.into());
+            message(tr("msg.saved", &[]))
+        }
         (Method::POST, ["settings", "hosts"]) => {
             let l = layout.clone();
             let n = blocking(move || {
